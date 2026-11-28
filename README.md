@@ -52,6 +52,7 @@ static_oai_pmh:
   # repository_name: ...                   # default: title
   # data: metadata-file                    # default: the `metadata` setting
   # identifier_column: objectid            # local part of the OAI identifier
+  # skip_rows_with: [parentid]            # leave out rows with a value in these columns (CollectionBuilder child objects)
   # sets: my-sets        # data file with set_id, name, description
   # set_column: item_sets                  # column listing a record's set_ids
   # deleted: my-deleted  # data file of deleted records (objectid or identifier_column, deleted = datestamp)

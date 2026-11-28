@@ -105,6 +105,8 @@ module StaticOaiPmh
       @sets = sets
       @formats = StaticOaiPmh.formats.merge(config_formats)
       rows = rows.select { |r| present?(r["objectid"]) || present?(r[id_column]) }
+      skip = Array(config["skip_rows_with"]).map(&:to_s)
+      rows = rows.reject { |r| skip.any? { |c| present?(r[c]) } } # e.g. parentid: child rows of a compound object
       rows = rows.map { |r| StaticOaiPmh.row_hooks.reduce(r.to_h) { |acc, hook| hook.call(acc, config) } }
       @records = rows.map { |r| record_entry(r) } + deleted.map { |r| deleted_entry(r) }
       @records.sort_by! { |r| r[:id_sort] }
