@@ -32,6 +32,16 @@ class TestStaticOaiPmh < Minitest::Test
     refute_includes files["ListRecords/oai_dc/s1.xml"], "oai:example.org:a1"
   end
 
+  def test_skip_rows_with
+    rows = ROWS + [{ "objectid" => "c3", "parentid" => "b2", "title" => "Page 1" }]
+    assert_equal 3, repo(rows: rows).records.size
+    files = repo(rows: rows, conf: { "skip_rows_with" => ["parentid"] }).files
+    refute files.key?("GetRecord/oai_dc/c3.xml")
+    refute_includes files["ListIdentifiers/oai_dc.xml"], "oai:example.org:c3"
+    assert files.key?("GetRecord/oai_dc/b2.xml")
+    assert_equal 2, repo(rows: rows, conf: { "skip_rows_with" => "parentid" }).records.size
+  end
+
   def test_uniform_new_datestamp_without_previous
     r = repo
     assert r.changed?
