@@ -1,0 +1,406 @@
+# frozen_string_literal: true
+
+# Static OAI-PMH 2.0 for static sites.
+#
+# Every response a harvester can ask for is written as a file at build time:
+#
+#   Identify.xml, ListMetadataFormats.xml, ListSets.xml
+#   ListRecords/<prefix>.xml          ListRecords/<prefix>/<setSpec>.xml
+#   ListIdentifiers/<prefix>.xml      ListIdentifiers/<prefix>/<setSpec>.xml
+#   GetRecord/<prefix>/<local id>.xml
+#   endpoint.json   settings read by the small request router (functions/oai.js)
+#   state.json      the datestamp and a hash of the records, read by the next build
+#
+# A whole list is one response (no resumptionToken), which suits collections of
+# a few thousand records.
+#
+# Datestamps ("datestamp" setting):
+#   uniform (default)  every record carries the same datestamp. It is the time of
+#                      the build in which any record, set or deletion last changed.
+#                      The build compares a hash of all records with the state.json
+#                      of the published site; when nothing changed, the previous
+#                      datestamp is kept. When something changed, every record gets
+#                      the new datestamp, so a harvester using `from` takes the
+#                      whole collection again.
+#   column             each record's datestamp comes from a column of the data
+#                      ("datestamp_column", default "modified"), or the build time
+#                      when that column is empty.
+
+require "cgi"
+require "digest"
+require "json"
+require "net/http"
+require "uri"
+require_relative "static_oai_pmh/version"
+
+module StaticOaiPmh
+  OAI_NS = "http://www.openarchives.org/OAI/2.0/"
+  SCHEMA_LOCATION = "http://www.openarchives.org/OAI/2.0/ http://www.openarchives.org/OAI/2.0/OAI-PMH.xsd"
+  DC_OPEN = '<oai_dc:dc xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/" ' \
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" ' \
+            'xsi:schemaLocation="http://www.openarchives.org/OAI/2.0/oai_dc/ http://www.openarchives.org/OAI/2.0/oai_dc.xsd">'
+  DEFAULT_DIR = "oai-static"
+  STATE_FILE = "state.json"
+  ENDPOINT_FILE = "endpoint.json"
+
+  # The 15 Dublin Core elements, each from the CollectionBuilder-CSV column of the same name
+  DEFAULT_DC = %w[title creator subject description publisher contributor date type
+                  format identifier source language relation coverage rights].map { |e| [e, [e]] }.freeze
+
+  # Values written as Markdown links in the CSV: [label](uri) or <uri>
+  LINK = /\A\[(.*)\]\((\S+)\)\z/m
+  AUTOLINK = /\A<(\S+)>\z/
+
+  Format = Struct.new(:prefix, :schema, :namespace, :block)
+
+  @formats = {}
+  @row_hooks = []
+
+  class << self
+    attr_reader :formats, :row_hooks
+
+    # Add a metadata format, or replace one (including the built-in oai_dc).
+    # The block receives (record, helper) and returns the XML that goes inside <metadata>.
+    # record[:row] is the CSV row; helper offers values, x, attr, dc_value, uri_value.
+    def register_format(prefix, schema:, namespace:, &block)
+      raise ArgumentError, "register_format needs a block" unless block
+
+      @formats[prefix.to_s] = Format.new(prefix.to_s, schema, namespace, block)
+    end
+
+    # Change each data row before it is used (for example to add a derived column).
+    # The block receives (row, config) and returns the row to use.
+    def on_row(&block)
+      @row_hooks << block
+    end
+
+    # [uri, label] for a URI value, nil for a literal
+    def uri_value(value)
+      if (m = LINK.match(value)) then [m[2], m[1]]
+      elsif (m = AUTOLINK.match(value)) then [m[1], nil]
+      end
+    end
+  end
+
+  register_format("oai_dc", schema: "http://www.openarchives.org/OAI/2.0/oai_dc.xsd",
+                            namespace: "http://www.openarchives.org/OAI/2.0/oai_dc/") do |record, h|
+    h.oai_dc(record[:row])
+  end
+
+  # Builds every response file from the data rows.
+  class Repository
+    attr_reader :config, :now, :datestamp
+
+    # config: the `static_oai_pmh:` settings (string keys) plus "base_url"
+    # rows, deleted, sets: arrays of hashes (string keys)
+    # previous: the parsed state.json of the published site, or nil
+    def initialize(config:, rows:, deleted: [], sets: [], previous: nil, now: Time.now.utc)
+      @config = config
+      @now = now.utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+      @sep = config["separator"] || ";"
+      @mode = (config["datestamp"] || "uniform").to_s
+      raise ArgumentError, "datestamp must be uniform or column, not #{@mode}" unless %w[uniform column].include?(@mode)
+
+      @prefix = config["identifier_prefix"].to_s
+      @sets = sets
+      rows = rows.select { |r| present?(r["objectid"]) || present?(r[id_column]) }
+      rows = rows.map { |r| StaticOaiPmh.row_hooks.reduce(r.to_h) { |acc, hook| hook.call(acc, config) } }
+      @records = rows.map { |r| record_entry(r) } + deleted.map { |r| deleted_entry(r) }
+      @records.sort_by! { |r| r[:id_sort] }
+      @metadata = {}
+      @records.each do |r|
+        next if r[:deleted]
+
+        StaticOaiPmh.formats.each_value { |f| @metadata[[r[:local], f.prefix]] = f.block.call(r, self) }
+      end
+      @hash = content_hash
+      @datestamp = choose_datestamp(previous)
+      @records.each { |r| r[:datestamp] = @datestamp } if uniform?
+    end
+
+    def uniform?
+      @mode == "uniform"
+    end
+
+    def records
+      @records
+    end
+
+    def changed?
+      @changed
+    end
+
+    # { "relative/path.xml" => content }
+    def files
+      out = {}
+      out["Identify.xml"] = response("Identify", {}, identify)
+      out["ListMetadataFormats.xml"] = response("ListMetadataFormats", {}, list_formats)
+      out["ListSets.xml"] = response("ListSets", {}, list_sets)
+      StaticOaiPmh.formats.each_value do |f|
+        prefix = f.prefix
+        groups = [[nil, @records]] + @sets.map { |s| [s["set_id"].to_s, @records.select { |r| r[:sets].include?(s["set_id"].to_s) }] }
+        groups.each do |spec, recs|
+          name = spec ? "#{prefix}/#{spec}.xml" : "#{prefix}.xml"
+          args = { "metadataPrefix" => prefix }
+          args["set"] = spec if spec
+          if recs.empty?
+            %w[ListRecords ListIdentifiers].each do |verb|
+              out["#{verb}/#{name}"] = error_response(verb, args, "noRecordsMatch", "No records match.")
+            end
+            next
+          end
+          out["ListRecords/#{name}"] = response("ListRecords", args, recs.map { |r| record_xml(r, prefix) }.join)
+          out["ListIdentifiers/#{name}"] = response("ListIdentifiers", args, recs.map { |r| header_xml(r) }.join)
+        end
+        @records.each do |r|
+          out["GetRecord/#{prefix}/#{r[:local]}.xml"] =
+            response("GetRecord", { "identifier" => r[:identifier], "metadataPrefix" => prefix }, record_xml(r, prefix))
+        end
+      end
+      out[STATE_FILE] = "#{JSON.pretty_generate(state)}\n"
+      out[ENDPOINT_FILE] = "#{JSON.pretty_generate(endpoint)}\n"
+      out
+    end
+
+    def state
+      { "version" => 1, "datestamp_mode" => @mode, "datestamp" => (uniform? ? @datestamp : nil),
+        "hash" => @hash, "records" => @records.size }
+    end
+
+    # What functions/oai.js needs to answer requests
+    def endpoint
+      { "base_url" => @config["base_url"], "identifier_prefix" => @prefix,
+        "formats" => StaticOaiPmh.formats.keys, "datestamp" => (uniform? ? @datestamp : nil) }
+    end
+
+    # ---- helpers for format blocks ----
+
+    def values(row, cols)
+      Array(cols).flat_map { |c| row[c].to_s.split(@sep).reject { |v| v.strip.empty? } }
+    end
+
+    def x(text)
+      CGI.escapeHTML(text.to_s).gsub("&#39;", "'").gsub("\r", "&#13;")
+    end
+
+    def attr(text)
+      x(text).gsub("\n", "&#10;")
+    end
+
+    def uri_value(value)
+      StaticOaiPmh.uri_value(value)
+    end
+
+    # [label](uri) becomes <dc:x xsi:type="dcterms:URI" title="label">uri</dc:x>
+    def dc_value(element, value, lang = nil)
+      lang_attr = lang ? %( xml:lang="#{lang}") : ""
+      if (uri, label = uri_value(value))
+        title = label ? %( title="#{attr(label.strip)}") : ""
+        "<dc:#{element}#{lang_attr} xsi:type=\"dcterms:URI\"#{title}>#{x(uri)}</dc:#{element}>"
+      else
+        "<dc:#{element}#{lang_attr}>#{x(value)}</dc:#{element}>"
+      end
+    end
+
+    # The "dc" setting: a list of { element => [columns] }, in output order.
+    # An element may appear more than once. A column ending in _xx (two letters)
+    # gives xml:lang="xx". Within one entry, a value already written is not repeated.
+    def oai_dc(row)
+      body = dc_mapping.map do |element, cols|
+        seen = []
+        cols.flat_map do |c|
+          lang = c[/_([a-z]{2})\z/, 1]
+          written = values(row, c).map { |v| dc_value(element, v, lang) }.reject { |v| seen.include?(v) }
+          seen += written
+          written
+        end.join
+      end.join
+      "#{DC_OPEN}#{body}</oai_dc:dc>"
+    end
+
+    private
+
+    def present?(value)
+      !value.to_s.strip.empty?
+    end
+
+    def id_column
+      @config["identifier_column"] || "objectid"
+    end
+
+    def dc_mapping
+      @dc_mapping ||= begin
+        raw = @config["dc"]
+        if raw.nil? then DEFAULT_DC
+        else
+          Array(raw).flat_map { |entry| entry.map { |element, cols| [element.to_s, Array(cols).map(&:to_s)] } }
+        end
+      end
+    end
+
+    def local_id(row)
+      id = row[id_column].to_s.strip
+      id.empty? ? row["objectid"].to_s.strip : id
+    end
+
+    def id_sort(local)
+      local.match?(/\A\d+\z/) ? [0, local.to_i, local] : [1, 0, local]
+    end
+
+    def column_datestamp(value)
+      present?(value) ? value.strip : @now
+    end
+
+    def record_entry(row)
+      local = local_id(row)
+      { local: local, identifier: "#{@prefix}#{local}", row: row,
+        datestamp: column_datestamp(row[@config["datestamp_column"] || "modified"]),
+        sets: values(row, @config["set_column"] || "item_sets"), id_sort: id_sort(local) }
+    end
+
+    def deleted_entry(row)
+      local = local_id(row)
+      { local: local, identifier: "#{@prefix}#{local}", deleted: true,
+        datestamp: column_datestamp(row["deleted"]),
+        sets: values(row, @config["set_column"] || "item_sets"), id_sort: id_sort(local) }
+    end
+
+    # Everything a harvester sees except datestamps and responseDate
+    def content_hash
+      d = Digest::SHA256.new
+      d << list_sets << "\n" << StaticOaiPmh.formats.keys.join(",") << "\n"
+      @records.each do |r|
+        d << r[:identifier] << "\t" << (r[:deleted] ? "deleted" : "") << "\t" << r[:sets].join(",") << "\n"
+        StaticOaiPmh.formats.each_key { |p| d << @metadata[[r[:local], p]].to_s << "\n" }
+      end
+      d.hexdigest
+    end
+
+    def choose_datestamp(previous)
+      unless uniform?
+        @changed = true
+        return nil
+      end
+
+      if previous.is_a?(Hash) && previous["hash"] == @hash && previous["datestamp_mode"] == "uniform" &&
+         previous["datestamp"].to_s.match?(/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\z/)
+        @changed = false
+        previous["datestamp"]
+      else
+        @changed = true
+        @now
+      end
+    end
+
+    def request_attrs(verb, args)
+      { "verb" => verb }.merge(args).map { |k, v| %( #{k}="#{attr(v)}") }.join
+    end
+
+    def envelope(verb, args, inner)
+      <<~XML
+        <?xml version="1.0" encoding="UTF-8"?>
+        <OAI-PMH xmlns="#{OAI_NS}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="#{SCHEMA_LOCATION}">
+          <responseDate>#{@now}</responseDate>
+          <request#{request_attrs(verb, args)}>#{x(@config['base_url'])}</request>
+          #{inner}
+        </OAI-PMH>
+      XML
+    end
+
+    def response(verb, args, body)
+      envelope(verb, args, "<#{verb}>#{body}</#{verb}>")
+    end
+
+    def error_response(verb, args, code, message)
+      envelope(verb, args, %(<error code="#{code}">#{x(message)}</error>))
+    end
+
+    def identify
+      earliest = @records.map { |r| r[:datestamp] }.min || @now
+      repo_id = @prefix.split(":")[1]
+      "<repositoryName>#{x(@config['repository_name'])}</repositoryName>" \
+        "<baseURL>#{x(@config['base_url'])}</baseURL><protocolVersion>2.0</protocolVersion>" \
+        "#{Array(@config['admin_email']).map { |e| "<adminEmail>#{x(e)}</adminEmail>" }.join}" \
+        "<earliestDatestamp>#{earliest}</earliestDatestamp><deletedRecord>persistent</deletedRecord>" \
+        "<granularity>YYYY-MM-DDThh:mm:ssZ</granularity>" \
+        '<description><oai-identifier xmlns="http://www.openarchives.org/OAI/2.0/oai-identifier" ' \
+        'xsi:schemaLocation="http://www.openarchives.org/OAI/2.0/oai-identifier http://www.openarchives.org/OAI/2.0/oai-identifier.xsd">' \
+        "<scheme>oai</scheme><repositoryIdentifier>#{x(repo_id)}</repositoryIdentifier><delimiter>:</delimiter>" \
+        "<sampleIdentifier>#{x(@prefix)}#{x(@records.first ? @records.first[:local] : '1')}</sampleIdentifier></oai-identifier></description>"
+    end
+
+    def list_formats
+      StaticOaiPmh.formats.each_value.map do |f|
+        "<metadataFormat><metadataPrefix>#{f.prefix}</metadataPrefix><schema>#{f.schema}</schema>" \
+          "<metadataNamespace>#{f.namespace}</metadataNamespace></metadataFormat>"
+      end.join
+    end
+
+    def list_sets
+      @list_sets ||= @sets.map do |s|
+        desc = values(s, "description").map { |v| dc_value("description", v) }.join
+        desc_xml = desc.empty? ? "" : "<setDescription>#{DC_OPEN}#{desc}</oai_dc:dc></setDescription>"
+        "<set><setSpec>#{x(s['set_id'])}</setSpec><setName>#{x(s['name'])}</setName>#{desc_xml}</set>"
+      end.join
+    end
+
+    def header_xml(r)
+      status = r[:deleted] ? ' status="deleted"' : ""
+      "<header#{status}><identifier>#{x(r[:identifier])}</identifier><datestamp>#{x(r[:datestamp])}</datestamp>" \
+        "#{r[:sets].map { |s| "<setSpec>#{x(s)}</setSpec>" }.join}</header>"
+    end
+
+    def record_xml(r, prefix)
+      return "<record>#{header_xml(r)}</record>" if r[:deleted]
+
+      "<record>#{header_xml(r)}<metadata>#{@metadata[[r[:local], prefix]]}</metadata></record>"
+    end
+  end
+
+  # The state.json of the previous build: "live" (fetched from the published site),
+  # "none", or a local directory that holds a copy of the published <dir>/.
+  # The environment variable OAI_PMH_PREVIOUS overrides the setting.
+  module Previous
+    module_function
+
+    def load(setting, live_url:, logger: nil)
+      setting = ENV["OAI_PMH_PREVIOUS"] if ENV["OAI_PMH_PREVIOUS"] && !ENV["OAI_PMH_PREVIOUS"].empty?
+      case setting.to_s
+      when "none", "false" then nil
+      when "", "live" then fetch(live_url, logger)
+      else read(File.join(setting.to_s, STATE_FILE), logger)
+      end
+    end
+
+    def read(path, logger)
+      return nil unless File.file?(path)
+
+      JSON.parse(File.read(path))
+    rescue JSON::ParserError
+      logger&.warn("OAI-PMH:", "could not parse #{path}")
+      nil
+    end
+
+    def fetch(url, logger, limit = 3)
+      return nil if url.nil? || url.empty?
+
+      uri = URI(url)
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = uri.scheme == "https"
+      http.open_timeout = 10
+      http.read_timeout = 20
+      res = http.request(Net::HTTP::Get.new(uri.request_uri))
+      case res
+      when Net::HTTPSuccess then JSON.parse(res.body)
+      when Net::HTTPRedirection
+        limit.positive? ? fetch(URI.join(url, res["location"]).to_s, logger, limit - 1) : nil
+      else
+        logger&.info("OAI-PMH:", "no previous state at #{url} (HTTP #{res.code}); records get a new datestamp")
+        nil
+      end
+    rescue StandardError => e
+      logger&.info("OAI-PMH:", "no previous state at #{url} (#{e.class}); records get a new datestamp")
+      nil
+    end
+  end
+end
