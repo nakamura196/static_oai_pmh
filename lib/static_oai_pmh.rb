@@ -26,7 +26,7 @@
 #                      ("datestamp_column", default "modified"), or the build time
 #                      when that column is empty.
 
-require "cgi"
+require "cgi/escape"
 require "digest"
 require "json"
 require "net/http"
@@ -103,6 +103,7 @@ module StaticOaiPmh
 
       @prefix = config["identifier_prefix"].to_s
       @sets = sets
+      @formats = StaticOaiPmh.formats.merge(config_formats)
       rows = rows.select { |r| present?(r["objectid"]) || present?(r[id_column]) }
       rows = rows.map { |r| StaticOaiPmh.row_hooks.reduce(r.to_h) { |acc, hook| hook.call(acc, config) } }
       @records = rows.map { |r| record_entry(r) } + deleted.map { |r| deleted_entry(r) }
@@ -111,7 +112,7 @@ module StaticOaiPmh
       @records.each do |r|
         next if r[:deleted]
 
-        StaticOaiPmh.formats.each_value { |f| @metadata[[r[:local], f.prefix]] = f.block.call(r, self) }
+        @formats.each_value { |f| @metadata[[r[:local], f.prefix]] = f.block.call(r, self) }
       end
       @hash = content_hash
       @datestamp = choose_datestamp(previous)
@@ -136,7 +137,7 @@ module StaticOaiPmh
       out["Identify.xml"] = response("Identify", {}, identify)
       out["ListMetadataFormats.xml"] = response("ListMetadataFormats", {}, list_formats)
       out["ListSets.xml"] = response("ListSets", {}, list_sets)
-      StaticOaiPmh.formats.each_value do |f|
+      @formats.each_value do |f|
         prefix = f.prefix
         groups = [[nil, @records]] + @sets.map { |s| [s["set_id"].to_s, @records.select { |r| r[:sets].include?(s["set_id"].to_s) }] }
         groups.each do |spec, recs|
@@ -170,7 +171,7 @@ module StaticOaiPmh
     # What functions/oai.js needs to answer requests
     def endpoint
       { "base_url" => @config["base_url"], "identifier_prefix" => @prefix,
-        "formats" => StaticOaiPmh.formats.keys, "datestamp" => (uniform? ? @datestamp : nil) }
+        "formats" => @formats.keys, "datestamp" => (uniform? ? @datestamp : nil) }
     end
 
     # ---- helpers for format blocks ----
@@ -202,20 +203,60 @@ module StaticOaiPmh
       end
     end
 
-    # The "dc" setting: a list of { element => [columns] }, in output order.
+    # The "dc" setting: a list of { element => spec }, in output order (see mapping_values).
     # An element may appear more than once. A column ending in _xx (two letters)
-    # gives xml:lang="xx". Within one entry, a value already written is not repeated.
+    # gives xml:lang="xx". Within one entry, a value already written from an earlier
+    # column is not repeated.
     def oai_dc(row)
-      body = dc_mapping.map do |element, cols|
-        seen = []
-        cols.flat_map do |c|
-          lang = c[/_([a-z]{2})\z/, 1]
-          written = values(row, c).map { |v| dc_value(element, v, lang) }.reject { |v| seen.include?(v) }
-          seen += written
-          written
-        end.join
+      body = dc_mapping.map do |element, spec|
+        written = mapping_values(row, spec).map { |v, col| [dc_value(element, v, col.to_s[/_([a-z]{2})\z/, 1]), col] }
+        skip_repeats(written)
       end.join
       "#{DC_OPEN}#{body}</oai_dc:dc>"
+    end
+
+    # A format defined in the "formats" setting: flat elements in one namespace.
+    def mapped_format(row, prefix, conf)
+      ns = (conf["xmlns_prefix"] || prefix).to_s
+      root = (conf["root"] || prefix).to_s
+      body = mapping(conf["elements"]).map do |element, spec|
+        skip_repeats(mapping_values(row, spec).map { |v, col| ["<#{ns}:#{element}>#{x(v)}</#{ns}:#{element}>", col] })
+      end.join
+      %(<#{ns}:#{root} xmlns:#{ns}="#{attr(conf['namespace'])}" ) +
+        %(xsi:schemaLocation="#{attr(conf['namespace'])} #{attr(conf['schema'])}">#{body}</#{ns}:#{root}>)
+    end
+
+    # The values of one mapping entry, as [value, column] pairs. A spec is a list of
+    # columns, or a hash:
+    #   columns:  [a, b]      the values of these columns, in order
+    #   exclude:  "^omeka-"   leave out values matching this regular expression
+    #   first:    true        only the first value
+    #   value:    raw | label | uri | year
+    #             label: a Markdown link gives its label (a link without one is left out)
+    #             uri:   a Markdown link gives its URI
+    #             year:  the part before the first "-", when it is a number of 3+ digits
+    #   prefix:   "Note: "    text put before each value
+    #   template: "https://example.org/items/{objectid}"
+    #             one value; {column} is the first value of that column, and nothing
+    #             is written when one of them is empty
+    def mapping_values(row, spec)
+      spec = spec.is_a?(Hash) ? spec : { "columns" => Array(spec) }
+      out = if spec["template"]
+              t = render_template(spec["template"].to_s, row)
+              t ? [[t, nil]] : []
+            else
+              Array(spec["columns"]).map(&:to_s).flat_map { |c| values(row, c).map { |v| [v, c] } }
+            end
+      if spec["exclude"]
+        re = Regexp.new(spec["exclude"].to_s)
+        out = out.reject { |v, _| v.match?(re) }
+      end
+      out = out.first(1) if spec["first"]
+      out = out.filter_map do |v, c|
+        v = transform(v, spec["value"].to_s)
+        v && ["#{spec['prefix']}#{v}", c]
+      end
+      out
     end
 
     private
@@ -229,12 +270,57 @@ module StaticOaiPmh
     end
 
     def dc_mapping
-      @dc_mapping ||= begin
-        raw = @config["dc"]
-        if raw.nil? then DEFAULT_DC
-        else
-          Array(raw).flat_map { |entry| entry.map { |element, cols| [element.to_s, Array(cols).map(&:to_s)] } }
+      @dc_mapping ||= @config["dc"].nil? ? DEFAULT_DC : mapping(@config["dc"])
+    end
+
+    # a list of { element => spec } as [[element, spec], ...]
+    def mapping(raw)
+      Array(raw).flat_map { |entry| entry.map { |element, spec| [element.to_s, spec] } }
+    end
+
+    def config_formats
+      (@config["formats"] || {}).to_h do |prefix, conf|
+        prefix = prefix.to_s
+        %w[namespace schema elements].each do |k|
+          raise ArgumentError, "formats.#{prefix} needs #{k}" if conf[k].nil?
         end
+        [prefix, Format.new(prefix, conf["schema"], conf["namespace"],
+                            ->(record, h) { h.mapped_format(record[:row], prefix, conf) })]
+      end
+    end
+
+    # Join the written values of one entry, leaving out a value already written from
+    # an earlier column (a value repeated within one column is kept, as in the data).
+    def skip_repeats(written)
+      seen = []
+      written.chunk_while { |a, b| a[1] == b[1] }.flat_map do |group|
+        out = group.map(&:first).reject { |w| seen.include?(w) }
+        seen += out
+        out
+      end.join
+    end
+
+    def render_template(template, row)
+      missing = false
+      text = template.gsub(/\{([^{}]+)\}/) do
+        v = row[Regexp.last_match(1)].to_s.split(@sep).map(&:strip).reject(&:empty?).first
+        missing = true unless v
+        v.to_s
+      end
+      missing ? nil : text
+    end
+
+    def transform(value, mode)
+      case mode
+      when "", "raw" then value
+      when "label"
+        uri, label = uri_value(value)
+        uri ? label : value
+      when "uri" then uri_value(value)&.first || value
+      when "year"
+        year = value.strip.split("-", 2).first.to_s
+        year.match?(/\A\d+\z/) && year.to_i >= 100 ? year : nil
+      else raise ArgumentError, "value must be raw, label, uri or year, not #{mode}"
       end
     end
 
@@ -268,10 +354,10 @@ module StaticOaiPmh
     # Everything a harvester sees except datestamps and responseDate
     def content_hash
       d = Digest::SHA256.new
-      d << list_sets << "\n" << StaticOaiPmh.formats.keys.join(",") << "\n"
+      d << list_sets << "\n" << @formats.keys.join(",") << "\n"
       @records.each do |r|
         d << r[:identifier] << "\t" << (r[:deleted] ? "deleted" : "") << "\t" << r[:sets].join(",") << "\n"
-        StaticOaiPmh.formats.each_key { |p| d << @metadata[[r[:local], p]].to_s << "\n" }
+        @formats.each_key { |p| d << @metadata[[r[:local], p]].to_s << "\n" }
       end
       d.hexdigest
     end
@@ -330,7 +416,7 @@ module StaticOaiPmh
     end
 
     def list_formats
-      StaticOaiPmh.formats.each_value.map do |f|
+      @formats.each_value.map do |f|
         "<metadataFormat><metadataPrefix>#{f.prefix}</metadataPrefix><schema>#{f.schema}</schema>" \
           "<metadataNamespace>#{f.namespace}</metadataNamespace></metadataFormat>"
       end.join

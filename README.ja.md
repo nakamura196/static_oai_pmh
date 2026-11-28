@@ -44,9 +44,42 @@ end
 
 `_config.yml` の設定項目は [README.md](README.md#installation) を見てください。必須は `identifier_prefix` だけです。
 
+## マッピング
+
+`dc:`（と、下の `elements:`）の各行は `要素: 指定` で、出す順に並べます。同じ要素を何度書いてもかまいません。指定は列の一覧か、次のキーを持つハッシュです。
+
+| キー | 意味 |
+| --- | --- |
+| `columns: [a, b]` | これらの列の値を順に（複数の値は区切り文字で分けます） |
+| `exclude: "^omeka-"` | この正規表現に合う値を除きます |
+| `first: true` | 最初の値だけ |
+| `value: label` | Markdown のリンクはラベルにします（ラベルの無いリンクは出しません） |
+| `value: uri` | Markdown のリンクは URI にします |
+| `value: year` | 最初の `-` より前の部分。3 桁以上の数のときだけ出します |
+| `prefix: "注記: "` | 各値の前に付ける文字列 |
+| `template: "https://example.org/items/{objectid}"` | 値を 1 つ作ります。`{列名}` はその列の最初の値です。どれかが空なら出しません |
+
+1 つの行の中では、前の列で出した値をくり返しません。1 つの列の中で同じ値がくり返されているときは、データのとおりに残します。
+
 ## 形式を足す
 
-`_plugins/` に Ruby のファイルを置き、`StaticOaiPmh.register_format` で形式を足します。`StaticOaiPmh.on_row` で、各行に派生の列を足せます。例は [README.md](README.md#more-formats) にあります。`register_format("oai_dc", ...)` で、組み込みの oai_dc を置き換えられます。
+1 つの名前空間に平らに要素を並べる形式は、`_config.yml` だけで足せます。コードは要りません。
+
+```yaml
+static_oai_pmh:
+  formats:
+    curation:
+      namespace: http://www.openarchives.org/OAI/2.0/curation/
+      schema: http://www.openarchives.org/OAI/2.0/curation.xsd
+      elements:
+        - title: {columns: [title], first: true}
+        - issued: {columns: [date], first: true}
+        - year: {columns: [date], first: true, value: year}
+        - relation: {template: "https://example.org/s/{site}/record/{objectid}"}
+        - description: {columns: [call_number], value: label, prefix: "請求記号 / Call Number: "}
+```
+
+それより込み入った形式は、`_plugins/` に Ruby のファイルを置き、`StaticOaiPmh.register_format` で足します。`StaticOaiPmh.on_row` で、各行に派生の列を足せます。例は [README.md](README.md#more-formats) にあります。`register_format("oai_dc", ...)` で、組み込みの oai_dc を置き換えられます。
 
 ## 開発
 

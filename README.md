@@ -61,15 +61,53 @@ static_oai_pmh:
   # dc:                                    # oai_dc mapping, in output order (default: the 15 DC elements from same-name columns)
   #   - title: [title]
   #   - creator: [creator_ja, creator_en]  # a column ending in _xx gives xml:lang="xx"
+  # formats:                               # more formats, written as mappings (see "More formats")
 ```
 
 Values written as Markdown links (`[label](uri)` or `<uri>`) become `xsi:type="dcterms:URI"` with the label as `title`.
 
 `OAI_PMH_PREVIOUS=none` (or a directory) overrides `previous` for local testing.
 
+## Mappings
+
+Each entry of `dc:` (and of `elements:` below) is `element: spec`, in output order; an element may appear more than once. A spec is a list of columns, or a hash:
+
+| Key | Meaning |
+| --- | --- |
+| `columns: [a, b]` | the values of these columns, in order (multiple values split by the separator) |
+| `exclude: "^omeka-"` | leave out values matching this regular expression |
+| `first: true` | only the first value |
+| `value: label` | a Markdown link gives its label (a link without a label is left out) |
+| `value: uri` | a Markdown link gives its URI |
+| `value: year` | the part before the first `-`, when it is a number of three or more digits |
+| `prefix: "Note: "` | text put before each value |
+| `template: "https://example.org/items/{objectid}"` | one value; `{column}` is the first value of that column, and nothing is written when one of them is empty |
+
+Within one entry, a value already written from an earlier column is not repeated; a value repeated within one column is kept, as in the data.
+
 ## More formats
 
-Add a Ruby file to `_plugins/`:
+A format with flat elements in one namespace can be written in `_config.yml`, with no code:
+
+```yaml
+static_oai_pmh:
+  formats:
+    curation:
+      namespace: http://www.openarchives.org/OAI/2.0/curation/
+      schema: http://www.openarchives.org/OAI/2.0/curation.xsd
+      # root: curation            # root element (default: the prefix)
+      # xmlns_prefix: curation    # namespace prefix of the elements (default: the prefix)
+      elements:
+        - title: {columns: [title], first: true}
+        - issued: {columns: [date], first: true}
+        - year: {columns: [date], first: true, value: year}
+        - relation: {template: "https://example.org/s/{site}/record/{objectid}"}
+        - description: {columns: [call_number], value: label, prefix: "Call Number: "}
+```
+
+This writes `<curation:curation xmlns:curation="..." xsi:schemaLocation="..."><curation:title>...</curation:title>...</curation:curation>`.
+
+For anything else, add a Ruby file to `_plugins/`:
 
 ```ruby
 StaticOaiPmh.register_format("mods", schema: "http://www.loc.gov/standards/mods/v3/mods-3-7.xsd",
@@ -78,7 +116,7 @@ StaticOaiPmh.register_format("mods", schema: "http://www.loc.gov/standards/mods/
   %(<mods xmlns="http://www.loc.gov/mods/v3"><titleInfo><title>#{h.x(title)}</title></titleInfo></mods>)
 end
 
-# derived columns, available to every format and to the dc mapping
+# derived columns, available to every format and to the mappings
 StaticOaiPmh.on_row { |row, config| row.merge("uri" => "<https://example.org/items/#{row['objectid']}>") }
 ```
 

@@ -70,6 +70,38 @@ class TestStaticOaiPmh < Minitest::Test
     assert_includes xml, '<dc:creator xml:lang="ja">山田</dc:creator><dc:creator xml:lang="en">Yamada</dc:creator>'
   end
 
+  def test_format_from_settings
+    rows = [{ "objectid" => "x", "title" => "T", "date" => "1913-04", "rights" => "[CC BY](https://cc.org/by)",
+              "note" => "a;a;[link only](https://e.org)", "note2" => "a;b", "site" => "main" }]
+    fmt = { "namespace" => "https://e.org/ns/", "schema" => "https://e.org/ns.xsd",
+            "elements" => [
+              { "title" => { "columns" => ["title"], "first" => true } },
+              { "year" => { "columns" => ["date"], "value" => "year" } },
+              { "rights" => { "columns" => ["rights"], "value" => "uri" } },
+              { "relation" => { "template" => "https://e.org/{site}/{objectid}" } },
+              { "seeAlso" => { "template" => "https://e.org/{missing}" } },
+              { "note" => { "columns" => %w[note note2], "value" => "label", "prefix" => "N: " } }
+            ] }
+    xml = repo(rows: rows, conf: { "formats" => { "ex" => fmt } }).files["GetRecord/ex/x.xml"]
+    assert_includes xml, '<ex:ex xmlns:ex="https://e.org/ns/" xsi:schemaLocation="https://e.org/ns/ https://e.org/ns.xsd">' \
+                         "<ex:title>T</ex:title><ex:year>1913</ex:year><ex:rights>https://cc.org/by</ex:rights>" \
+                         "<ex:relation>https://e.org/main/x</ex:relation>" \
+                         "<ex:note>N: a</ex:note><ex:note>N: a</ex:note><ex:note>N: link only</ex:note><ex:note>N: b</ex:note></ex:ex>"
+    refute_includes xml, "seeAlso"
+    assert_includes repo(rows: rows, conf: { "formats" => { "ex" => fmt } }).files["ListMetadataFormats.xml"],
+                    "<metadataPrefix>ex</metadataPrefix><schema>https://e.org/ns.xsd</schema>"
+  end
+
+  def test_dc_entry_with_exclude_and_template
+    rows = [{ "objectid" => "omeka-5", "omeka_id" => "5" }, { "objectid" => "u-1", "omeka_id" => "6" }]
+    dc = [{ "identifier" => { "columns" => ["objectid"], "exclude" => "^omeka-" } },
+          { "identifier" => { "template" => "<https://e.org/items/{omeka_id}>" } }]
+    files = repo(rows: rows, conf: { "dc" => dc }).files
+    assert_includes files["GetRecord/oai_dc/omeka-5.xml"],
+                    "#{StaticOaiPmh::DC_OPEN}<dc:identifier xsi:type=\"dcterms:URI\">https://e.org/items/5</dc:identifier></oai_dc:dc>"
+    assert_includes files["GetRecord/oai_dc/u-1.xml"], "<dc:identifier>u-1</dc:identifier><dc:identifier xsi:type"
+  end
+
   def test_registered_format_and_row_hook
     StaticOaiPmh.register_format("test", schema: "s", namespace: "n") { |rec, h| "<t>#{h.x(rec[:row]['extra'])}</t>" }
     StaticOaiPmh.on_row { |row, _conf| row.merge("extra" => "from hook") }
