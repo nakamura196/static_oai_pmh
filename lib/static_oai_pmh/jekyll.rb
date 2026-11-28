@@ -24,7 +24,9 @@ module StaticOaiPmh
 
       dir = (cfg["dir"] || DEFAULT_DIR).to_s.gsub(%r{\A/+|/+\z}, "")
       cfg = cfg.merge(
+        "dir" => dir,
         "base_url" => cfg["base_url"] || "#{site_base(site)}/oai",
+        "htaccess_root" => cfg["htaccess_root"] || URI(site_base(site)).path.to_s,
         "repository_name" => cfg["repository_name"] || site.config["title"],
         "separator" => cfg["separator"] || site.config["metadata-separator"] || ";"
       )
@@ -36,6 +38,7 @@ module StaticOaiPmh
 
       repo = Repository.new(config: cfg, rows: rows, deleted: deleted, sets: sets, previous: previous)
       repo.files.each { |path, content| add(site, dir, path, content) }
+      add(site, "", ".htaccess", repo.htaccess) if repo.htaccess?
       note = if !uniform then "datestamps from the data"
              elsif repo.changed? then "changed: every record has the new datestamp #{repo.datestamp}"
              else "unchanged: datestamp #{repo.datestamp} kept"
@@ -44,7 +47,8 @@ module StaticOaiPmh
     end
 
     def add(site, dir, path, content)
-      page = ::Jekyll::PageWithoutAFile.new(site, site.source, File.join(dir, File.dirname(path)), File.basename(path))
+      sub = [dir, File.dirname(path)].reject { |d| d.empty? || d == "." }
+      page = ::Jekyll::PageWithoutAFile.new(site, site.source, File.join(*sub), File.basename(path))
       page.content = content
       page.data["layout"] = nil
       page.data["sitemap"] = false

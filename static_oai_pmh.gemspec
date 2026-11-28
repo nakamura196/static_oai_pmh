@@ -9,7 +9,8 @@ Gem::Specification.new do |spec|
   spec.summary = "Static OAI-PMH 2.0 for Jekyll and CollectionBuilder sites"
   spec.description = "Writes every OAI-PMH response as a file at build time, with a small Cloudflare Pages " \
                      "Function that answers /oai?verb=... from those files. By default every record carries " \
-                     "one datestamp, renewed only when the published records change."
+                     "one datestamp, renewed only when the published records change. An optional .htaccess does the same
+                     routing on plain Apache."
   spec.homepage = "https://github.com/nakamura196/static_oai_pmh"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.1"
