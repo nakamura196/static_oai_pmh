@@ -16,8 +16,40 @@
 | `GetRecord/<prefix>/<識別子>.xml` | `GetRecord` |
 | `endpoint.json` | `functions/oai.js` が読む設定 |
 | `state.json` | 更新日と、全レコードのハッシュ。次の組み上げが読む |
+| `errors/<code>.xml` | エラー応答（`htaccess: true` のときだけ） |
 
 一覧は 1 回の応答で全件を返します（`resumptionToken` は出しません）。数千件までのコレクションを想定しています。
+
+## Cloudflare の代わりに Apache（`.htaccess`）で動かす
+
+レンタルサーバなどの普通の Apache には、`functions/oai.js` を置く場所がありません。`htaccess: true` にすると、サイトのルートに `.htaccess` も書き出します。中身は `mod_rewrite` の規則で、`functions/oai.js` と同じ振り分けを、URL のクエリ文字列を読むだけで行います。PHP もプログラムも要りません。`functions/oai.js` は変わらず、Cloudflare Pages でもそのまま使えます。
+
+```yaml
+static_oai_pmh:
+  identifier_prefix: "oai:example.org:"
+  htaccess: true
+  # htaccess_root: /sub     # 既定: url + baseurl のパス。下を参照
+```
+
+`_site/` を（`.htaccess` ごと）アップロードすれば、`/oai?verb=Identify` に答えます。
+
+必要なものと前提:
+
+- `mod_rewrite` が有効で、`.htaccess` から使えること（`AllowOverride FileInfo` または `All`）。多くの共用サーバは満たしています
+- サイトが `DOCUMENT_ROOT` に `htaccess_root`（`url` + `baseurl` のパス。例: `/sub`）を足した場所から配られていること。レコードやセットのファイルがあるかを `%{DOCUMENT_ROOT}<htaccess_root>/oai-static/...` で確かめるためです。ファイルの置き場所が違うときは `htaccess_root` を設定します
+- 入口は `base_url` のパス（既定は `/oai`。末尾の `/` はあってもなくても可）を、`htaccess_root` からの相対で読みます
+- 規則は `# BEGIN static_oai_pmh` と `# END static_oai_pmh` で囲んであります。ルートに自前の `.htaccess` がある場合は、この組み上げのものとは両立しないので、必要なら中身を手でコピーしてください。`AddType`・`AddCharset` により、サイトの `.xml` はすべて `text/xml; charset=utf-8` で返ります
+
+確かめる内容は `functions/oai.js` と同じ順です。引数の重複、未知の verb（`badVerb`）、その verb で使えない引数、`resumptionToken`（`badResumptionToken`）、必須引数の欠落、`from`・`until` の誤り（書式、粒度の不一致、`from` が `until` より後）、未知の `metadataPrefix`（`cannotDisseminateFormat`）、未知の識別子（`idDoesNotExist`）、未知または空のセット（`noRecordsMatch`）。引数の順は問いません。識別子は `oai%3Aexample.org%3A1` のようにエンコードされていても通ります。セットに階層はないので `noSetHierarchy` は使いません。
+
+`datestamp: uniform` では、組み上げの更新日を規則に書き込み、`from`・`until` をそれと正確に比べます（該当なしは `noRecordsMatch`）。`functions/oai.js` と同じです。`datestamp: column` では書式だけを確かめ、全件を返します。これも `functions/oai.js` と同じです。
+
+制限:
+
+- エラーを含め、静的な応答の `responseDate` はすべて組み上げの時刻です。エラー応答の `<request>` に引数は写せません
+- `resumptionToken` は出しません（一覧は 1 回で全件）。POST は使えません（規則はクエリ文字列だけを読みます）
+- 引数の重複や不正は、クエリ文字列の生の文字列への正規表現で見つけます。引数名の特殊なエンコードまでは解きません
+- GitHub Pages ではこの方法でも OAI-PMH を出せません。クエリ文字列を無視し、書き換え規則も動かないためです。Cloudflare Pages（`functions/oai.js`）か Apache を使ってください
 
 ## 更新日（datestamp）
 
@@ -86,6 +118,7 @@ static_oai_pmh:
 ```sh
 bundle install
 bundle exec rake test
+test/apache/run.zsh      # Docker の Apache httpd と functions/oai.js に同じ要求を送って確かめる
 ```
 
 ## ライセンス

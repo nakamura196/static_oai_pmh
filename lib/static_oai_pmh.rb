@@ -10,6 +10,7 @@
 #   GetRecord/<prefix>/<local id>.xml
 #   endpoint.json   settings read by the small request router (functions/oai.js)
 #   state.json      the datestamp and a hash of the records, read by the next build
+#   errors/<code>.xml  error responses, only with "htaccess: true" (see Htaccess)
 #
 # A whole list is one response (no resumptionToken), which suits collections of
 # a few thousand records.
@@ -32,6 +33,7 @@ require "json"
 require "net/http"
 require "uri"
 require_relative "static_oai_pmh/version"
+require_relative "static_oai_pmh/htaccess"
 
 module StaticOaiPmh
   OAI_NS = "http://www.openarchives.org/OAI/2.0/"
@@ -42,6 +44,7 @@ module StaticOaiPmh
   DEFAULT_DIR = "oai-static"
   STATE_FILE = "state.json"
   ENDPOINT_FILE = "endpoint.json"
+  ERRORS_FOR_APACHE = Htaccess::ERRORS
 
   # The 15 Dublin Core elements, each from the CollectionBuilder-CSV column of the same name
   DEFAULT_DC = %w[title creator subject description publisher contributor date type
@@ -160,9 +163,21 @@ module StaticOaiPmh
             response("GetRecord", { "identifier" => r[:identifier], "metadataPrefix" => prefix }, record_xml(r, prefix))
         end
       end
+      ERRORS_FOR_APACHE.each { |code, message| out["errors/#{code}.xml"] = error_response(nil, {}, code, message) } if htaccess?
       out[STATE_FILE] = "#{JSON.pretty_generate(state)}\n"
       out[ENDPOINT_FILE] = "#{JSON.pretty_generate(endpoint)}\n"
       out
+    end
+
+    def htaccess?
+      @config["htaccess"] == true
+    end
+
+    # Apache rules (mod_rewrite) that do what functions/oai.js does; written at the site root
+    def htaccess
+      Htaccess.new(formats: @formats.keys, identifier_prefix: @prefix, datestamp: (uniform? ? @datestamp : nil),
+                   dir: (@config["dir"] || DEFAULT_DIR).to_s.gsub(%r{\A/+|/+\z}, ""),
+                   path: htaccess_path, root: @config["htaccess_root"].to_s).render
     end
 
     def state
@@ -380,7 +395,18 @@ module StaticOaiPmh
       end
     end
 
+    # the path of the endpoint below the site root: the path of base_url without htaccess_root
+    def htaccess_path
+      path = URI(@config["base_url"].to_s).path.to_s.gsub(%r{\A/+|/+\z}, "")
+      root = @config["htaccess_root"].to_s.gsub(%r{\A/+|/+\z}, "")
+      path = path.delete_prefix(root).delete_prefix("/") if !root.empty? && path.start_with?(root)
+      path.empty? ? "oai" : path
+    end
+
+    # verb nil: a static error file, whose request element carries no arguments
     def request_attrs(verb, args)
+      return "" if verb.nil?
+
       { "verb" => verb }.merge(args).map { |k, v| %( #{k}="#{attr(v)}") }.join
     end
 

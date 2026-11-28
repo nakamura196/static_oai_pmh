@@ -16,8 +16,40 @@ Under `_site/oai-static/` (production builds only):
 | `GetRecord/<prefix>/<local id>.xml` | `GetRecord` |
 | `endpoint.json` | settings for `functions/oai.js` |
 | `state.json` | the datestamp and a hash of the records, read by the next build |
+| `errors/<code>.xml` | error responses (only with `htaccess: true`) |
 
 A whole list is one response (no `resumptionToken`). This suits collections of a few thousand records.
+
+## Apache (`.htaccess`) instead of Cloudflare
+
+On a plain Apache server (a rental/shared host) there is no place for `functions/oai.js`. With `htaccess: true` the gem also writes a `.htaccess` at the site root. Its `mod_rewrite` rules do what `functions/oai.js` does, by reading the query string: no PHP, no program. `functions/oai.js` is unchanged and still works on Cloudflare Pages.
+
+```yaml
+static_oai_pmh:
+  identifier_prefix: "oai:example.org:"
+  htaccess: true
+  # htaccess_root: /sub     # default: the path of url + baseurl; see below
+```
+
+Upload the whole `_site/` (including `.htaccess`) and `/oai?verb=Identify` answers.
+
+Requirements and assumptions:
+
+- `mod_rewrite` is enabled, and the host allows `.htaccess` to use it (`AllowOverride FileInfo`, or `All`). Most shared hosts do.
+- The site is served from `DOCUMENT_ROOT` plus `htaccess_root` (the path of `url` + `baseurl`, for example `/sub`). The rules check that a record or set file exists with `%{DOCUMENT_ROOT}<htaccess_root>/oai-static/...`, so set `htaccess_root` if the files live elsewhere.
+- The endpoint is the path of `base_url` (default `/oai`, with or without a trailing slash), relative to `htaccess_root`.
+- The rules are wrapped in `# BEGIN static_oai_pmh` / `# END static_oai_pmh`. A site cannot have its own `.htaccess` at the root and this one at once; copy the block into yours by hand if you need both. `AddType`/`AddCharset` serve every `.xml` of the site as `text/xml; charset=utf-8`.
+
+What is checked, in the order of `functions/oai.js`: repeated arguments, unknown verb (`badVerb`), arguments the verb does not allow, `resumptionToken` (`badResumptionToken`), missing required arguments, bad `from`/`until` (syntax, different granularity, `from` later than `until`), unknown `metadataPrefix` (`cannotDisseminateFormat`), unknown identifier (`idDoesNotExist`), unknown or empty set (`noRecordsMatch`). Arguments may come in any order, and identifiers may be percent-encoded (`oai%3Aexample.org%3A1`). `noSetHierarchy` does not apply (sets are flat).
+
+With `datestamp: uniform` the build datestamp is written into the rules, and `from`/`until` are compared with it exactly (`noRecordsMatch`), as `functions/oai.js` does. With `datestamp: column` they are checked for syntax only and the whole list is returned, as in `functions/oai.js`.
+
+Limitations:
+
+- Every static response, errors included, carries the `responseDate` of the build. Error responses cannot repeat the request arguments in `<request>`.
+- No `resumptionToken` (a whole list is one response), and POST requests are not supported (the rules read only the query string).
+- Repeated or illegal arguments are detected with regular expressions on the raw query string; unusual encodings of argument names are not decoded.
+- GitHub Pages cannot serve OAI-PMH this way: it ignores the query string and runs no rewrite rules. Use Cloudflare Pages (`functions/oai.js`) or Apache.
 
 ## Datestamps
 
@@ -59,6 +91,8 @@ static_oai_pmh:
   # datestamp: uniform                     # or column
   # previous: live                         # live, none, or a directory with a copy of the published oai-static/
   # dir: oai-static
+  # htaccess: true                         # also write an Apache .htaccess (see "Apache")
+  # htaccess_root: /sub                    # default: the path of url + baseurl
   # dc:                                    # oai_dc mapping, in output order (default: the 15 DC elements from same-name columns)
   #   - title: [title]
   #   - creator: [creator_ja, creator_en]  # a column ending in _xx gives xml:lang="xx"
@@ -128,6 +162,7 @@ StaticOaiPmh.on_row { |row, config| row.merge("uri" => "<https://example.org/ite
 ```sh
 bundle install
 bundle exec rake test
+test/apache/run.zsh      # Apache httpd in Docker, and functions/oai.js, answer the same requests
 ```
 
 ## License
