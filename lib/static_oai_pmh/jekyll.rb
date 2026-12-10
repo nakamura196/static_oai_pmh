@@ -26,6 +26,7 @@ module StaticOaiPmh
       cfg = cfg.merge(
         "dir" => dir,
         "base_url" => cfg["base_url"] || "#{site_base(site)}/oai",
+        "static_repository_url" => cfg["static_repository_url"] || "#{site_base(site)}/#{dir}/#{STATIC_REPOSITORY_FILE}",
         "htaccess_root" => cfg["htaccess_root"] || URI(site_base(site)).path.to_s,
         "repository_name" => cfg["repository_name"] || site.config["title"],
         "separator" => cfg["separator"] || site.config["metadata-separator"] || ";"
@@ -43,7 +44,9 @@ module StaticOaiPmh
              elsif repo.changed? then "changed: every record has the new datestamp #{repo.datestamp}"
              else "unchanged: datestamp #{repo.datestamp} kept"
              end
+      note += "; with #{STATIC_REPOSITORY_FILE}" if repo.static_repository?
       ::Jekyll.logger.info "OAI-PMH:", "#{repo.records.size} records, #{sets.size} sets -> #{dir}/ (#{note})"
+      repo.warnings.each { |w| ::Jekyll.logger.warn "OAI-PMH:", w }
     end
 
     def add(site, dir, path, content)
