@@ -93,6 +93,8 @@ static_oai_pmh:
   # dir: oai-static
   # htaccess: true                         # also write an Apache .htaccess (see "Apache")
   # htaccess_root: /sub                    # default: the path of url + baseurl
+  # static_repository: true                # also write oai-static/static-repository.xml (see "OAI Static Repository")
+  # static_repository_gateway: https://gateway.example.org/oai   # URL of the Static Repository Gateway
   # dc:                                    # oai_dc mapping, in output order (default: the 15 DC elements from same-name columns)
   #   - title: [title]
   #   - creator: [creator_ja, creator_en]  # a column ending in _xx gives xml:lang="xx"
@@ -102,6 +104,28 @@ static_oai_pmh:
 Values written as Markdown links (`[label](uri)` or `<uri>`) become `xsi:type="dcterms:URI"` with the label as `title`.
 
 `OAI_PMH_PREVIOUS=none` (or a directory) overrides `previous` for local testing.
+
+## OAI Static Repository
+
+```yaml
+static_oai_pmh:
+  static_repository: true
+  static_repository_gateway: https://gateway.example.org/oai
+```
+
+This also writes `oai-static/static-repository.xml`, one file that follows the OAI guideline [Specification for an OAI Static Repository and an OAI Static Repository Gateway](https://www.openarchives.org/OAI/2.0/guidelines-static-repository.htm) (2004-04-23). It holds `Identify`, `ListMetadataFormats` and one `ListRecords` per metadata format, and its records are the same XML as in the other files. It validates against the official [static-repository.xsd](http://www.openarchives.org/OAI/2.0/static-repository.xsd).
+
+The file is for registering the site with a Static Repository Gateway (a service that answers OAI-PMH requests on behalf of such files). Ordinary harvesters keep using `/oai?verb=...` (the Cloudflare Pages function or the `.htaccess` router); they do not need this file. Public gateways appear to be inactive; this has not been verified, and the file has not been tested against a running gateway.
+
+What the format cannot hold, and what is written instead:
+
+- **Sets** are left out (no `setSpec` in the headers, section 3.2). A warning is logged when `sets` is configured.
+- **Deleted records** are left out and `deletedRecord` is `no` (section 3.2). A warning is logged when `deleted` lists any.
+- **Datestamps** are cut to `YYYY-MM-DD` and `granularity` is `YYYY-MM-DD` (section 3.2).
+- **Size:** the format targets 1 to 5000 records (section 1). A warning is logged outside that range; the file is still written.
+- **MIME type:** a Static Repository must be served as `text/xml` (section 3.2). The generated `.htaccess` does this on Apache; check what your host sends for `.xml` files (Cloudflare Pages may send `application/xml`).
+
+`baseURL` must equal the Static Repository base URL: the gateway URL, a `/`, and the file's own URL without `https://` (section 2). With `static_repository_gateway: https://gateway.example.org/oai` and a site at `https://example.org`, it is `https://gateway.example.org/oai/example.org/oai-static/static-repository.xml`. Register the file with `https://gateway.example.org/oai?initiate=https://example.org/oai-static/static-repository.xml` (section 3.3). When `static_repository_gateway` is not set, no such URL exists, so the file's `baseURL` is the site's own `/oai` endpoint and a warning is logged: a gateway will not accept the file until the setting is added. `static_repository_url` overrides the file's own URL (for example behind a proxy). `admin_email` is required by the format.
 
 ## Mappings
 
