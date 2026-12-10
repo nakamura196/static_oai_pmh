@@ -17,6 +17,7 @@
 | `endpoint.json` | `functions/oai.js` が読む設定 |
 | `state.json` | 更新日と、全レコードのハッシュ。次の組み上げが読む |
 | `errors/<code>.xml` | エラー応答（`htaccess: true` のときだけ） |
+| `static-repository.xml` | OAI Static Repository 形式の 1 ファイル（`static_repository: true` のときだけ。下を参照） |
 
 一覧は 1 回の応答で全件を返します（`resumptionToken` は出しません）。数千件までのコレクションを想定しています。
 
@@ -75,6 +76,28 @@ end
 [`functions/oai.js`](functions/oai.js) を、サイトのリポジトリの `functions/oai.js` に写します（Cloudflare Pages）。書き換えは要りません。
 
 `_config.yml` の設定項目は [README.md](README.md#installation) を見てください。必須は `identifier_prefix` だけです。
+
+## OAI Static Repository
+
+```yaml
+static_oai_pmh:
+  static_repository: true
+  static_repository_gateway: https://gateway.example.org/oai
+```
+
+OAI のガイドライン [Specification for an OAI Static Repository and an OAI Static Repository Gateway](https://www.openarchives.org/OAI/2.0/guidelines-static-repository.htm)（2004-04-23）に沿った 1 ファイル、`oai-static/static-repository.xml` も書き出します。`Identify`、`ListMetadataFormats`、メタデータ形式ごとの `ListRecords` を含み、レコードの XML は他のファイルと同じです。公式の [static-repository.xsd](http://www.openarchives.org/OAI/2.0/static-repository.xsd) で検証を通ります。
+
+このファイルは、Static Repository Gateway（このようなファイルの代わりに OAI-PMH の要求に答えるサービス）にサイトを登録するためのものです。ふつうのハーベスタは今までどおり `/oai?verb=...`（Cloudflare Pages の関数、または `.htaccess`）を使うので、このファイルは要りません。公開されているゲートウェイは動いていないようですが、確かめてはいません。動いているゲートウェイでの試験もしていません。
+
+この形式で表せないものと、代わりに書くもの:
+
+- **セット**は書きません（ヘッダに `setSpec` を付けない。仕様 3.2 節）。`sets` を設定していると警告を出します。
+- **削除されたレコード**は書かず、`deletedRecord` は `no` にします（仕様 3.2 節）。`deleted` に載っていると警告を出します。
+- **更新日**は `YYYY-MM-DD` に切り、`granularity` も `YYYY-MM-DD` にします（仕様 3.2 節）。
+- **件数**は 1〜5000 件が想定です（仕様 1 節）。範囲外なら警告を出しますが、ファイルは書きます。
+- **MIME タイプ**は `text/xml` で配る決まりです（仕様 3.2 節）。Apache では書き出す `.htaccess` がそうします。ほかのホストは `.xml` に何を付けるか確かめてください（Cloudflare Pages は `application/xml` かもしれません）。
+
+`baseURL` は Static Repository base URL と一致させる決まりです。ゲートウェイの URL、`/`、このファイル自身の URL から `https://` を除いたもの、を続けた形です（仕様 2 節）。サイトが `https://example.org` で、`static_repository_gateway: https://gateway.example.org/oai` なら、`https://gateway.example.org/oai/example.org/oai-static/static-repository.xml` になります。登録は `https://gateway.example.org/oai?initiate=https://example.org/oai-static/static-repository.xml` にアクセスして行います（仕様 3.3 節）。`static_repository_gateway` が未設定のときは、この URL を作れないので、`baseURL` にはサイト自身の `/oai` を書き、警告を出します。設定を足すまで、ゲートウェイはこのファイルを受け付けません。`static_repository_url` でファイル自身の URL を変えられます（プロキシの内側にあるときなど）。`admin_email` はこの形式で必須です。
 
 ## マッピング
 
