@@ -11,6 +11,8 @@
 #   endpoint.json   settings read by the small request router (functions/oai.js)
 #   state.json      the datestamp and a hash of the records, read by the next build
 #   errors/<code>.xml  error responses, only with "htaccess: true" (see Htaccess)
+#   static-repository.xml  one file in the OAI Static Repository format, only with
+#                      "static_repository: true" (see Repository#static_repository)
 #
 # A whole list is one response (no resumptionToken), which suits collections of
 # a few thousand records.
@@ -44,6 +46,9 @@ module StaticOaiPmh
   DEFAULT_DIR = "oai-static"
   STATE_FILE = "state.json"
   ENDPOINT_FILE = "endpoint.json"
+  STATIC_REPOSITORY_FILE = "static-repository.xml"
+  STATIC_REPOSITORY_NS = "http://www.openarchives.org/OAI/2.0/static-repository"
+  STATIC_REPOSITORY_MAX = 5000
   ERRORS_FOR_APACHE = Htaccess::ERRORS
 
   # The 15 Dublin Core elements, each from the CollectionBuilder-CSV column of the same name
@@ -93,6 +98,12 @@ module StaticOaiPmh
   # Builds every response file from the data rows.
   class Repository
     attr_reader :config, :now, :datestamp
+
+    # Messages about records the optional static-repository.xml cannot represent;
+    # filled by #files
+    def warnings
+      @warnings ||= []
+    end
 
     # config: the `static_oai_pmh:` settings (string keys) plus "base_url"
     # rows, deleted, sets: arrays of hashes (string keys)
@@ -163,6 +174,7 @@ module StaticOaiPmh
             response("GetRecord", { "identifier" => r[:identifier], "metadataPrefix" => prefix }, record_xml(r, prefix))
         end
       end
+      out[STATIC_REPOSITORY_FILE] = static_repository if static_repository?
       ERRORS_FOR_APACHE.each { |code, message| out["errors/#{code}.xml"] = error_response(nil, {}, code, message) } if htaccess?
       out[STATE_FILE] = "#{JSON.pretty_generate(state)}\n"
       out[ENDPOINT_FILE] = "#{JSON.pretty_generate(endpoint)}\n"
@@ -171,6 +183,50 @@ module StaticOaiPmh
 
     def htaccess?
       @config["htaccess"] == true
+    end
+
+    def static_repository?
+      @config["static_repository"] == true
+    end
+
+    # The baseURL of the Static Repository (spec 2 "Static Repository base URL"): the
+    # gateway URL, one "/", then the Static Repository URL without its "http://".
+    # Without a gateway there is no such URL, so the endpoint's own base URL is
+    # written (the file is then not registrable with any gateway).
+    def static_base_url
+      url = @config["static_repository_url"].to_s
+      gateway = @config["static_repository_gateway"].to_s
+      return @config["base_url"] if url.empty? || gateway.empty?
+
+      "#{gateway.chomp('/')}/#{url.sub(%r{\A[A-Za-z][A-Za-z0-9+.-]*://}, '')}"
+    end
+
+    # One XML file in the format of the "OAI Static Repository" guideline (2004-04-23):
+    # Identify, ListMetadataFormats and one ListRecords per metadata format. It has no
+    # sets, no deleted records, and only YYYY-MM-DD datestamps (spec 3.1, 3.2).
+    def static_repository
+      recs = @records.reject { |r| r[:deleted] }
+      skipped = @records.size - recs.size
+      warnings << "static-repository.xml cannot hold deleted records (spec 3.2); #{skipped} left out" if skipped.positive?
+      warnings << "static-repository.xml cannot express sets (spec 3.2); #{@sets.size} sets left out" unless @sets.empty?
+      warnings << "static-repository.xml has #{recs.size} records; the specification targets 1-#{STATIC_REPOSITORY_MAX}" if recs.size > STATIC_REPOSITORY_MAX
+      warnings << "static-repository.xml has no records; the specification targets 1-#{STATIC_REPOSITORY_MAX}" if recs.empty?
+      warnings << "static-repository.xml needs admin_email (Identify requires adminEmail)" if Array(@config["admin_email"]).empty?
+      if @config["static_repository_gateway"].to_s.empty?
+        warnings << "static_repository_gateway is not set: baseURL is the endpoint's own URL, " \
+                    "so a gateway will not accept static-repository.xml (spec 3.2, 3.3)"
+      end
+      lists = @formats.each_value.map do |f|
+        %(  <ListRecords metadataPrefix="#{attr(f.prefix)}">\n#{recs.map { |r| "    #{record_xml(r, f.prefix, static: true)}\n" }.join}  </ListRecords>\n)
+      end.join
+      <<~XML
+        <?xml version="1.0" encoding="UTF-8"?>
+        <Repository xmlns="#{STATIC_REPOSITORY_NS}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="#{STATIC_REPOSITORY_NS} #{STATIC_REPOSITORY_NS}.xsd">
+          #{static_identify(recs)}
+          <ListMetadataFormats>#{list_formats(ns: true)}</ListMetadataFormats>
+        #{lists.chomp}
+        </Repository>
+      XML
     end
 
     # Apache rules (mod_rewrite) that do what functions/oai.js does; written at the site root
@@ -431,21 +487,38 @@ module StaticOaiPmh
 
     def identify
       earliest = @records.map { |r| r[:datestamp] }.min || @now
-      repo_id = @prefix.split(":")[1]
       "<repositoryName>#{x(@config['repository_name'])}</repositoryName>" \
         "<baseURL>#{x(@config['base_url'])}</baseURL><protocolVersion>2.0</protocolVersion>" \
         "#{Array(@config['admin_email']).map { |e| "<adminEmail>#{x(e)}</adminEmail>" }.join}" \
         "<earliestDatestamp>#{earliest}</earliestDatestamp><deletedRecord>persistent</deletedRecord>" \
-        "<granularity>YYYY-MM-DDThh:mm:ssZ</granularity>" \
-        '<description><oai-identifier xmlns="http://www.openarchives.org/OAI/2.0/oai-identifier" ' \
+        "<granularity>YYYY-MM-DDThh:mm:ssZ</granularity>#{identifier_description}"
+    end
+
+    def identifier_description
+      repo_id = @prefix.split(":")[1]
+      '<description><oai-identifier xmlns="http://www.openarchives.org/OAI/2.0/oai-identifier" ' \
         'xsi:schemaLocation="http://www.openarchives.org/OAI/2.0/oai-identifier http://www.openarchives.org/OAI/2.0/oai-identifier.xsd">' \
         "<scheme>oai</scheme><repositoryIdentifier>#{x(repo_id)}</repositoryIdentifier><delimiter>:</delimiter>" \
         "<sampleIdentifier>#{x(@prefix)}#{x(@records.first ? @records.first[:local] : '1')}</sampleIdentifier></oai-identifier></description>"
     end
 
-    def list_formats
+    # Identify for the static repository: the children are in the OAI-PMH namespace
+    # (oai: prefix), and the values the specification fixes are written as it requires
+    def static_identify(recs)
+      earliest = recs.map { |r| r[:datestamp].to_s[0, 10] }.min || @now[0, 10]
+      "<Identify xmlns:oai=\"#{OAI_NS}\">" \
+        "<oai:repositoryName>#{x(@config['repository_name'])}</oai:repositoryName>" \
+        "<oai:baseURL>#{x(static_base_url)}</oai:baseURL><oai:protocolVersion>2.0</oai:protocolVersion>" \
+        "#{Array(@config['admin_email']).map { |e| "<oai:adminEmail>#{x(e)}</oai:adminEmail>" }.join}" \
+        "<oai:earliestDatestamp>#{earliest}</oai:earliestDatestamp><oai:deletedRecord>no</oai:deletedRecord>" \
+        "<oai:granularity>YYYY-MM-DD</oai:granularity>#{identifier_description.gsub('<description>', '<oai:description>').gsub('</description>', '</oai:description>')}</Identify>"
+    end
+
+    # ns: each metadataFormat declares the OAI-PMH namespace itself (inside the static repository file)
+    def list_formats(ns: false)
+      open = ns ? %(<metadataFormat xmlns="#{OAI_NS}">) : "<metadataFormat>"
       @formats.each_value.map do |f|
-        "<metadataFormat><metadataPrefix>#{f.prefix}</metadataPrefix><schema>#{f.schema}</schema>" \
+        "#{open}<metadataPrefix>#{f.prefix}</metadataPrefix><schema>#{f.schema}</schema>" \
           "<metadataNamespace>#{f.namespace}</metadataNamespace></metadataFormat>"
       end.join
     end
@@ -458,16 +531,21 @@ module StaticOaiPmh
       end.join
     end
 
-    def header_xml(r)
+    # static: the header of a static repository (YYYY-MM-DD datestamp, no setSpec)
+    def header_xml(r, static: false)
+      return "<header><identifier>#{x(r[:identifier])}</identifier><datestamp>#{x(r[:datestamp].to_s[0, 10])}</datestamp></header>" if static
+
       status = r[:deleted] ? ' status="deleted"' : ""
       "<header#{status}><identifier>#{x(r[:identifier])}</identifier><datestamp>#{x(r[:datestamp])}</datestamp>" \
         "#{r[:sets].map { |s| "<setSpec>#{x(s)}</setSpec>" }.join}</header>"
     end
 
-    def record_xml(r, prefix)
+    def record_xml(r, prefix, static: false)
       return "<record>#{header_xml(r)}</record>" if r[:deleted]
 
-      "<record>#{header_xml(r)}<metadata>#{@metadata[[r[:local], prefix]]}</metadata></record>"
+      # inside static-repository.xml the default namespace is the static repository's
+      open = static ? %(<record xmlns="#{OAI_NS}">) : "<record>"
+      "#{open}#{header_xml(r, static: static)}<metadata>#{@metadata[[r[:local], prefix]]}</metadata></record>"
     end
   end
 
